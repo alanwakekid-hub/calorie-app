@@ -2600,6 +2600,7 @@ const AI_PROMPT = [
   '{"name": "ชื่อ", "grams": ตัวเลข, "kcal": ตัวเลข, "protein": ตัวเลข, "carbs": ตัวเลข, "fat": ตัวเลข, "fiber": ตัวเลข, "sugar": ตัวเลข, "sodium": ตัวเลข, "confidence": "low" หรือ "medium" หรือ "high"}',
   '- grams เป็นกรัม, kcal เป็นกิโลแคลอรี่, protein carbs fat fiber sugar เป็นกรัม, sodium เป็นมิลลิกรัม',
   '- ค่าทุกค่าเป็นของปริมาณทั้งหมดในรูป ไม่ใช่ต่อ 100 g',
+  '- ถ้าในรูปมีอาหารหลายอย่างแยกจานกัน ให้ใส่ "items" เป็นอาร์เรย์ โดยแต่ละรายการมี name, grams, kcal, protein, carbs, fat, fiber, sugar, sodium ของจานนั้น และค่าบนสุดให้เป็นผลรวมของทุกจาน ถ้ามีอาหารอย่างเดียวไม่ต้องใส่ items',
   '- ถ้าไม่ใช่อาหารหรือเครื่องดื่มเลย ให้ name เป็น ""',
   '- ถ้าไม่แน่ใจค่าใด ให้ใส่ null',
 ].join('\n');
@@ -2854,6 +2855,10 @@ async function callAi(photo, chat) {
   else text = await askOpenAi(photo, cfg, chat);
   const parsed = parseJsonLoose(text);
   const result = toAiResult(parsed);
+  if (result && Array.isArray(parsed.items)) {
+    const items = parsed.items.map((x) => toAiResult(x)).filter(Boolean);
+    if (items.length > 1) result.items = items;
+  }
   if (!result) {
     const noFood = parsed && typeof parsed === 'object' && !String(parsed.name || '').trim();
     throw aiErr(noFood ? 'no_food' : 'invalid_json');
@@ -2893,9 +2898,34 @@ function updateAnalyzeBtn() {
   $('aiHintWrap').hidden = !pendingPhoto;
 }
 
+// แสดงผลเมื่อในรูปมีหลายจาน แยกแต่ละรายการให้เพิ่มทีละอย่างหรือทั้งหมด
+function renderAiItems(box) {
+  const dis = aiBusy ? 'disabled' : '';
+  box.innerHTML = `
+    <section class="card-block">
+      <strong>${ico('sparkle')}ในรูปมี ${aiFood.items.length} รายการ</strong>
+      <span class="sub">รวม ${Math.round(aiFood.totals.kcal)} kcal</span>
+      ${aiFood.items.map((it, i) => `
+        <div class="row">
+          <div class="info">
+            <span class="name">${esc(it.food.name)}</span>
+            <span class="sub">ประมาณ ${it.grams} g · ${Math.round(it.totals.kcal)} kcal · ${esc(nutriLine(it.totals))}</span>
+          </div>
+          <button class="btn-small" type="button" data-act="add-ai-item" data-i="${i}" ${dis}>เพิ่ม</button>
+        </div>`).join('')}
+      <p class="note">ค่าประมาณจากรูป อาจคลาดเคลื่อน ตรวจปริมาณก่อนบันทึกได้</p>
+      <button class="btn btn-primary" data-act="add-ai-all" type="button" ${dis}>เพิ่มทุกรายการ</button>
+      <label class="field"><span>ไม่ตรงกับรูป บอกได้</span>
+        <textarea id="aiDispute" rows="2" maxlength="300" ${dis} placeholder="เช่น อันที่สองเป็นข้าวไม่ใช่ก๋วยเตี๋ยว">${esc(aiDraft)}</textarea>
+      </label>
+      <button class="btn btn-ghost" data-act="dispute-ai" type="button" ${dis}>${aiBusy ? 'กำลังประเมินใหม่…' : 'ส่งข้อโต้แย้ง'}</button>
+    </section>`;
+}
+
 function renderAi() {
   const box = $('aiResult');
   if (!aiFood) { box.innerHTML = ''; return; }
+  if (aiFood.items) return renderAiItems(box);
   const { food, grams, totals } = aiFood;
   const dis = aiBusy ? 'disabled' : '';
   box.innerHTML = `
@@ -3022,6 +3052,43 @@ async function disputeAi() {
 async function addAiFood() {
   if (!aiFood) return;
   await chooseGrams(aiFood.food, aiFood.grams);
+}
+
+async function addAiItem(i) {
+  const it = aiFood && aiFood.items && aiFood.items[i];
+  if (it) await chooseGrams(it.food, it.grams);
+}
+
+// เพิ่มทุกจานในรูปทีละรายการ ใช้ปริมาณที่ AI ประมาณไว้
+function addAiAll() {
+  if (!aiFood || !aiFood.items) return;
+  const meal = $('meal').value;
+  const date = pickedDate();
+  aiFood.items.forEach((it) => {
+    const f = it.grams / 100;
+    const sc = (v) => (v == null ? null : Math.round(v * f * 100) / 100);
+    entries.push({
+      id: Date.now().toString(36) + Math.random().toString(36).slice(2, 7),
+      date,
+      meal,
+      name: it.food.name,
+      grams: it.grams,
+      kcal: sc(it.food.kcal),
+      protein: sc(it.food.protein),
+      carbs: sc(it.food.carbs),
+      fat: sc(it.food.fat),
+      fiber: sc(it.food.fiber),
+      sugar: sc(it.food.sugar),
+      sodium: sc(it.food.sodium),
+    });
+  });
+  saveEntries();
+  renderHome();
+  const n = aiFood.items.length;
+  aiFood = null;
+  aiDraft = '';
+  renderAi();
+  setAiNote(`เพิ่มแล้ว ${n} รายการ`);
 }
 
 /* ===== นำเข้าไฟล์ CSV / JSON ===== */
@@ -3188,6 +3255,9 @@ function setupEvents() {
   $('aiText').addEventListener('keydown', (e) => { if (e.key === 'Enter') analyzeText(); });
   $('aiResult').addEventListener('click', (e) => {
     if (e.target.closest('[data-act="add-ai"]')) addAiFood();
+    const itemBtn = e.target.closest('[data-act="add-ai-item"]');
+    if (itemBtn) addAiItem(Number(itemBtn.dataset.i));
+    if (e.target.closest('[data-act="add-ai-all"]')) addAiAll();
     if (e.target.closest('[data-act="dispute-ai"]')) disputeAi();
   });
   $('aiProvider').addEventListener('change', () => fillAiForm($('aiProvider').value));
