@@ -2903,14 +2903,14 @@ function renderAiItems(box) {
   const dis = aiBusy ? 'disabled' : '';
   box.innerHTML = `
     <section class="card-block">
-      <strong>${ico('sparkle')}ในรูปมี ${aiFood.items.length} รายการ</strong>
-      <span class="sub">รวม ${Math.round(aiFood.totals.kcal)} kcal</span>
+      <strong>${ico('sparkle')}ในรูปมี ${aiFood.items.length} รายการที่รอเพิ่ม</strong>
       ${aiFood.items.map((it, i) => `
         <div class="row">
           <div class="info">
             <span class="name">${esc(it.food.name)}</span>
             <span class="sub">ประมาณ ${it.grams} g · ${Math.round(it.totals.kcal)} kcal · ${esc(nutriLine(it.totals))}</span>
           </div>
+          <button class="btn-small" type="button" data-act="edit-ai-item" data-i="${i}" ${dis}>แก้ไข</button>
           <button class="btn-small" type="button" data-act="add-ai-item" data-i="${i}" ${dis}>เพิ่ม</button>
         </div>`).join('')}
       <p class="note">ค่าประมาณจากรูป อาจคลาดเคลื่อน ตรวจปริมาณก่อนบันทึกได้</p>
@@ -2935,6 +2935,7 @@ function renderAi() {
       <p class="note">${esc(nutriLine(totals))}</p>
       <p class="note">ค่าประมาณจากรูป อาจคลาดเคลื่อน ตรวจและปรับปริมาณก่อนบันทึกได้</p>
       <button class="btn btn-primary" data-act="add-ai" type="button" ${dis}>เพิ่มรายการนี้</button>
+      <button class="btn btn-ghost" data-act="edit-ai" type="button" ${dis}>แก้ไขก่อนเพิ่ม</button>
       <label class="field"><span>ไม่ตรงกับรูป บอกได้</span>
         <textarea id="aiDispute" rows="2" maxlength="300" ${dis} placeholder="เช่น จริง ๆ เป็นข้าวไม่ใช่ก๋วยเตี๋ยว หรือปริมาณประมาณ 250 g">${esc(aiDraft)}</textarea>
       </label>
@@ -3054,17 +3055,11 @@ async function addAiFood() {
   await chooseGrams(aiFood.food, aiFood.grams);
 }
 
-async function addAiItem(i) {
-  const it = aiFood && aiFood.items && aiFood.items[i];
-  if (it) await chooseGrams(it.food, it.grams);
-}
-
-// เพิ่มทุกจานในรูปทีละรายการ ใช้ปริมาณที่ AI ประมาณไว้
-function addAiAll() {
-  if (!aiFood || !aiFood.items) return;
+// บันทึกรายการจากผลวิเคราะห์รูป โดยอยู่ในหน้าวิเคราะห์ต่อ (ไม่เด้งกลับหน้าแรก)
+function saveAiEntries(list) {
   const meal = $('meal').value;
   const date = pickedDate();
-  aiFood.items.forEach((it) => {
+  list.forEach((it) => {
     const f = it.grams / 100;
     const sc = (v) => (v == null ? null : Math.round(v * f * 100) / 100);
     entries.push({
@@ -3084,9 +3079,72 @@ function addAiAll() {
   });
   saveEntries();
   renderHome();
+  if (date !== todayKey()) setHomeNote(`บันทึกลงวันที่ ${date} แล้ว ดูได้ในส่วนประวัติ`);
+}
+
+// แก้ไขผลวิเคราะห์ก่อนบันทึก: ชื่อ ปริมาณ และสารอาหารของรายการนั้น
+async function editAiFood(cur) {
+  const r = await ask({
+    title: 'แก้ไขรายการ',
+    okText: 'บันทึก',
+    fields: [
+      { id: 'name', label: 'ชื่อ', value: cur.food.name },
+      { id: 'grams', label: 'ปริมาณ', type: 'number', value: cur.grams, suffix: 'g' },
+      ...AI_NUTRI_KEYS.map((k) => ({
+        id: k,
+        label: k === 'kcal' ? 'พลังงาน (kcal)' : `${AI_LABELS[k]} (${k === 'sodium' ? 'mg' : 'g'})`,
+        type: 'number',
+        value: cur.totals[k] ?? '',
+      })),
+    ],
+  });
+  if (!r) return null;
+  const grams = Math.round(Number(r.grams));
+  if (!(grams > 0 && grams <= 2000)) { setAiNote('ปริมาณต้องอยู่ระหว่าง 1 ถึง 2000 g'); return null; }
+  const totals = {};
+  AI_NUTRI_KEYS.forEach((k) => { totals[k] = numOrNull(r[k]); });
+  if (totals.kcal == null) { setAiNote('ต้องใส่พลังงาน (kcal)'); return null; }
+  const food = { name: (r.name || cur.food.name).slice(0, 80) };
+  AI_NUTRI_KEYS.forEach((k) => {
+    food[k] = totals[k] == null ? null : Math.round((totals[k] * 100 / grams) * 100) / 100;
+  });
+  return { food, grams, totals };
+}
+
+async function editAiItem(i) {
+  if (!aiFood || !aiFood.items || !aiFood.items[i]) return;
+  const upd = await editAiFood(aiFood.items[i]);
+  if (upd) { aiFood.items[i] = upd; renderAi(); }
+}
+
+async function editAiSingle() {
+  if (!aiFood || aiFood.items) return;
+  const upd = await editAiFood(aiFood);
+  if (upd) { aiFood = upd; renderAi(); }
+}
+
+// เพิ่มทีละจาน แล้วเอาจานนั้นออกจากรายการที่รอ ยังอยู่ในหน้าวิเคราะห์
+function addAiItem(i) {
+  if (!aiFood || !aiFood.items || !aiFood.items[i]) return;
+  const [it] = aiFood.items.splice(i, 1);
+  saveAiEntries([it]);
+  setAiNote(`เพิ่ม ${it.food.name} แล้ว`);
+  if (!aiFood.items.length) {
+    aiFood = null;
+    aiDraft = '';
+    resetPhoto();
+  }
+  renderAi();
+}
+
+// เพิ่มทุกจานในรูปทีละรายการ ใช้ปริมาณที่ AI ประมาณไว้
+function addAiAll() {
+  if (!aiFood || !aiFood.items) return;
   const n = aiFood.items.length;
+  saveAiEntries(aiFood.items);
   aiFood = null;
   aiDraft = '';
+  resetPhoto();
   renderAi();
   setAiNote(`เพิ่มแล้ว ${n} รายการ`);
 }
@@ -3255,6 +3313,9 @@ function setupEvents() {
   $('aiText').addEventListener('keydown', (e) => { if (e.key === 'Enter') analyzeText(); });
   $('aiResult').addEventListener('click', (e) => {
     if (e.target.closest('[data-act="add-ai"]')) addAiFood();
+    if (e.target.closest('[data-act="edit-ai"]')) editAiSingle();
+    const editBtn = e.target.closest('[data-act="edit-ai-item"]');
+    if (editBtn) editAiItem(Number(editBtn.dataset.i));
     const itemBtn = e.target.closest('[data-act="add-ai-item"]');
     if (itemBtn) addAiItem(Number(itemBtn.dataset.i));
     if (e.target.closest('[data-act="add-ai-all"]')) addAiAll();
